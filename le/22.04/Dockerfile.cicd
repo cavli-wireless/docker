@@ -1,0 +1,35 @@
+# CI/CD image for LE (Yocto/OpenWrt) builds, used by GitHub Actions self-hosted runners
+FROM ghcr.io/cavli-wireless-public/jammy/le:latest
+
+ARG USERNAME=user
+ARG USER_UID=1000
+ARG USER_GID=1000
+
+# GitHub Actions runner dependencies and docker CLI (talks to host docker via /var/run/docker.sock)
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    curl ca-certificates jq unzip zip tzdata \
+    libicu70 libkrb5-3 liblttng-ust1 libssl3 zlib1g \
+    docker.io && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# BitBake requires a UTF-8 locale in the environment, not only installed
+RUN locale-gen en_US.UTF-8 && update-locale LANG=en_US.UTF-8
+ENV LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8
+
+# Build user matching the host UID/GID so files on mounted volumes keep the right owner
+# Docker socket access is granted at run time, since its GID differs per host:
+#   docker run --group-add $(stat -c '%g' /var/run/docker.sock) ...
+RUN groupadd -g ${USER_GID} ${USERNAME} && \
+    useradd -m -u ${USER_UID} -g ${USER_GID} -s /bin/bash ${USERNAME} && \
+    usermod -aG sudo ${USERNAME} && \
+    echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/${USERNAME} && \
+    chmod 0440 /etc/sudoers.d/${USERNAME}
+
+USER ${USERNAME}
+WORKDIR /home/${USERNAME}
+
+RUN git config --global user.name "firmware" && \
+    git config --global user.email "firmware@cavliwireless.com"
+
+CMD ["bash"]
