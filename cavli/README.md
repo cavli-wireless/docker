@@ -36,6 +36,15 @@ docker exec -it --user $(id -un) -e HOME=$HOME cavli_$(whoami) bash -l
 Keep sources in `~/cavli/workspace` (mounted at the same path), or add your own existing directory with
 `-m /path/to/src` on `setup`. Then see [Build](#build).
 
+**Container first, download later.** `init` creates the container and its mounts and downloads nothing; a later
+`setup` downloads into it without recreating it:
+
+```bash
+./cavli-setup init -m /path/to/src            # container runs, mounts in place, products "not downloaded"
+./cavli-setup setup cqm220                    # later: download and install; the container keeps running
+./cavli-setup setup cqm212 --internal         # see "When the container is recreated" for --internal
+```
+
 ## Size, time and disk
 
 Public install (default, `--external`): kernel and app builds. GB = 10^9 bytes, bundles 1.1.x.
@@ -96,15 +105,37 @@ remembered until you pass `--external`.
 
 | Command or option | What it does |
 |---|---|
-| `setup [products]` | download, then create or recreate the container (installed products stay). **Stops anything running in it** |
-| `status` | installed products, bundles, mounts |
-| `update` | pull the image again and recreate; versions come from your copy of the script, so download the newer one first |
+| `init [products]` | create the container with all mounts and download nothing (default: all four products; the list fixes the caches mounted). Takes `-m`, `--name`, `--ssh/--no-ssh`, `--internal` like `setup` |
+| `setup [products]` | download, then create or recreate the container (installed products stay). **Stops anything running in it**, except after `init` (see below) |
+| `status` | products (`not downloaded` after `init`), bundles, mounts, layout |
+| `update` | pull the image again and recreate (after `init`: only if the image changed); versions come from your copy of the script, so download the newer one first |
 | `version`, `--help` | image and bundle version; all commands |
 | `-m <dir>` | mount an existing host directory at the same path (repeatable, remembered) |
 | `--internal`, `--external` | full or app-only; remembered |
 | `--no-ssh`, `--ssh` | leave out or mount `~/.ssh`; remembered |
 | `--name <x>` | container `cavli_<user>_<x>`; pass it on **every** command for that container |
 | `CAVLI_ROOT=<dir>` | where everything is kept (default `~/cavli`); set it on every command. With `--name`, a fully separate install |
+
+### After `init`: no recreate, and when there still is one
+
+`init` mounts everything that must exist before it is filled (home, workspace, your `-m` directories, `~/.ssh`, the
+ccache and OpenWrt caches, the Yocto downloads, Buildroot) and shows `$CAVLI_ROOT` read-only at `/pkg/.cavli`. After a
+download, `setup` makes the staged bundles visible with symlinks `/pkg/...` into `/pkg/.cavli/...` (`docker exec`), so
+nothing running in the container is stopped and the mounts do not change. `status` shows `layout: linked` and the links.
+A container made by `setup` alone (no `init`) is recreated on every `setup` and `update`, as before.
+
+`setup` or `update` recreates an `init` container (all mounts kept, running work stopped) when:
+
+- **`--internal` or `--external` differs** from the one used at `init` (the container's `CQM_FULL`, read by `cqm-doctor`):
+  pass the one you will use to `init`, for example `init --internal`;
+- **a product was not named at `init`** (default: all four, so only after `init cqm220`);
+- **a new `-m` directory, or `--ssh` / `--no-ssh` changed**;
+- **the image changed** (`update` after a new image, or another `CAVLI_IMAGE_TAG`);
+- a staged directory lies **outside `$CAVLI_ROOT`** (a symlinked bundle target).
+
+The log line `recreating ... (reason)` names the cause. `init` again on an existing container does the same check.
+Tools that resolve symlinks see `/pkg/.cavli/...` paths; the Qualcomm tools (`--internal`) were only tested with
+dummy files, not with a real boot, tz or modem build.
 
 The container's `$HOME` is `$CAVLI_ROOT/home`, so your host git config is not in it. Set it once, inside the
 container, before `repo init`:

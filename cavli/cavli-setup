@@ -32,6 +32,8 @@ CAVLI_ROOT="${CAVLI_ROOT:-$HOME/cavli}"
 STATE_DIR="$CAVLI_ROOT/state"
 STATE_FILE="$STATE_DIR/state.json"
 CONTAINER_BASE=cavli
+STAGE_MOUNT=/pkg/.cavli        # linked layout: $CAVLI_ROOT, read-only, here; /pkg/... are links into it
+LAYOUT=direct                  # direct: every bundle is its own mount (recreate on each setup); linked: set by init
 
 # Appended as _<suffix> to the container name; combine with a separate
 # CAVLI_ROOT for a fully isolated instance (see README).
@@ -159,6 +161,10 @@ usage() {
     cat <<EOF
 cavli-setup — set up and manage the Cavli build container (cqm220, cqm212, cqm211, aq62).
 
+  init [cqm220] [cqm212] [cqm211] [aq62]
+                          create the container with all mounts (-m, --ssh, caches) and download
+                          nothing (default: all four). A later setup downloads into it and links
+                          the bundles in, without recreating it. Same options as setup.
   setup [cqm220] [cqm212] [cqm211] [aq62]
                           install/update and (re)create the container (default: all four).
   update                  bring the container's image and bundles up to date.
@@ -184,7 +190,9 @@ cavli_<user>. setup stages the kernel tool and the cache of each product
 old CQM_* / AQ62_* names) are read only when the CAVLI_* one is not set.
 
 Examples:
-  ./cavli-setup setup cqm220 -m /path/to/src                 # first install (external)
+  ./cavli-setup init -m /path/to/src                         # container and mounts first, no download
+  ./cavli-setup setup cqm220                                 # later: download, no recreate
+  ./cavli-setup setup cqm220 -m /path/to/src                 # or in one step (external)
   ./cavli-setup setup cqm212 aq62 -m /path/to/src            # add cqm212 and aq62
   ./cavli-setup setup --internal                             # internal (qcom tools)
   ./cavli-setup update                                       # bring up to date
@@ -220,8 +228,9 @@ state_merge() {
        --argjson br "$([[ "$BUILDROOT" == 1 ]] && echo true || echo false)" \
        --argjson kp "$([[ "$KPREBUILTS" == 1 ]] && echo true || echo false)" \
        --argjson mounts "$mounts_json" \
-       --argjson prods "$(printf '%s\n' $1 | jq -R . | jq -s .)" \
-       '.image_tag=$img | .bundle_version=$bv | .bundle_dir=$bd | .container=$cname |
+       --argjson prods "$(printf '%s\n' $1 | jq -R 'select(length > 0)' | jq -s .)" \
+       --arg layout "$LAYOUT" --argjson planned "$(printf '%s\n' ${PLANNED:-} | jq -R 'select(length > 0)' | jq -s .)" \
+       '.layout=$layout | .planned=((.planned // []) + $planned | unique) | .image_tag=$img | .bundle_version=$bv | .bundle_dir=$bd | .container=$cname |
         .ssh=$ssh | .full=$full | .buildroot=$br | .kprebuilts=$kp |
         .mounts=(((.mounts // []) + $mounts) | unique) |
         .products = (.products + (reduce $prods[] as $p ({}; .[$p]={"image_tag":$img,"bundle_version":$bv,"bundle_source":($bd | if . == "" then "release" else "local:"+. end)})))' \
@@ -919,6 +928,47 @@ yocto_downloads_dir() {
     else echo "$CAVLI_ROOT/downloads"; fi
 }
 
+# Read-only mounts of what is staged, as "src:dst:ro" lines for $1 = product list. Only what exists now is listed.
+bundle_specs() {
+    local products="$1" p c d
+    local need_qcom=no need_openwrt=no need_openwrt212=no
+    for p in $products; do
+        case "$p" in cqm220|cqm212|cqm211) need_qcom=yes;; esac
+        case "$p" in cqm220) need_openwrt=yes;; esac
+        case "$p" in cqm212) need_openwrt212=yes;; esac
+    done
+    # customer (default) install: no qcom bundle, no qcom mounts, regardless of which products are otherwise installed.
+    [[ "$FULL_MODE" == 1 ]] || need_qcom=no
+    [[ "$need_qcom" == yes ]] && qcom_mounts "$products"
+    # shared kernel-build prebuilts (public; LE.1.0 lines and cqm211 link /pkg/prebuilts), both paths
+    local prebuilts_dir; prebuilts_dir="$(resolve_prebuilts_dir "$CAVLI_ROOT/qcom/$BUNDLE_VERSION")"
+    [[ -n "$prebuilts_dir" ]] && echo "$prebuilts_dir:/pkg/prebuilts:ro"
+    if [[ "$need_openwrt" == yes ]]; then
+        local openwrt_dir="$CAVLI_ROOT/openwrt/$BUNDLE_VERSION"
+        [[ -d "$openwrt_dir/openwrt-prebuilt-backup" ]] && echo "$openwrt_dir/openwrt-prebuilt-backup:/pkg/openwrt-prebuilt-backup:ro"
+        [[ -f "$openwrt_dir/BUNDLE_VERSION" ]] && echo "$openwrt_dir/BUNDLE_VERSION:/pkg/OPENWRT_VERSION:ro"
+    fi
+    if [[ "$need_openwrt212" == yes ]]; then
+        local oc="$CAVLI_ROOT/openwrt212/$BUNDLE_VERSION/openwrt-prebuilt-backup"
+        [[ -d "$oc" ]] && echo "$oc:/pkg/cqm212-openwrt-prebuilt:ro"
+        local kp="$CAVLI_ROOT/kprebuilts212/$BUNDLE_VERSION/prebuilts-kobuk"
+        [[ "$KPREBUILTS" == 1 && -d "$kp" ]] && echo "$kp:/pkg/prebuilts-kobuk:ro"
+    fi
+    for p in $products; do case "$p" in cqm211|aq62)
+        local yocto_dir="$CAVLI_ROOT/yocto/$BUNDLE_VERSION"
+        [[ -d "$yocto_dir/llvm-arm-toolchain-ship" ]] && echo "$yocto_dir/llvm-arm-toolchain-ship:/pkg/yocto/llvm-arm-toolchain-ship:ro"
+        break;; esac
+    done
+    # line bundles, one read-only mount per AU tag (an AU symlink mounts its target)
+    for c in $(for p in $products; do line_bundles "$p"; done | sort -u); do
+        for d in "$CAVLI_ROOT/$c/$BUNDLE_VERSION"/{openwrt_cache,yocto}/*/; do
+            [[ -d "$d" ]] || continue
+            d="${d%/}"; echo "$(realpath "$d"):/pkg/${d#"$CAVLI_ROOT/$c/$BUNDLE_VERSION/"}:ro"
+        done
+    done
+    return 0
+}
+
 # --- one container, every installed product --------------------------------
 # Builds the `docker run` args for $1 = full product list into RUN_ARGS.
 # Writable ccache/OpenWrt caches are namespaced per product (/ccache/<p>,
@@ -955,59 +1005,32 @@ build_run_args() {
 
     RUN_ARGS+=(-e "CQM_FULL=$FULL_MODE")
 
-    local need_qcom=no need_openwrt=no need_openwrt212=no need_yocto=no p
+    local need_openwrt212=no need_yocto=no p
     for p in $products; do
-        case "$p" in cqm220|cqm212|cqm211) need_qcom=yes;; esac
-        case "$p" in cqm220) need_openwrt=yes;; esac
         case "$p" in cqm212) need_openwrt212=yes;; esac
         case "$p" in cqm211|aq62) need_yocto=yes;; esac
     done
-
-    # customer (default) install: no qcom bundle, no qcom mounts, regardless
-    # of which products are otherwise installed.
-    [[ "$FULL_MODE" == 1 ]] || need_qcom=no
-
-    if [[ "$need_qcom" == yes ]]; then
+    if [[ "$LAYOUT" == linked ]]; then
+        # bundles are linked in later (link_bundles): the whole root is visible, read-only, at /pkg/.cavli
+        [[ "$need_openwrt212" == yes ]] && RUN_ARGS+=(-e "OPENWRT_PREBUILT_CACHE_DIR=/pkg/cqm212-openwrt-prebuilt")
+        RUN_ARGS+=(-v "$CAVLI_ROOT:$STAGE_MOUNT:ro")
+    else
         local spec
-        while read -r spec; do [[ -n "$spec" ]] && RUN_ARGS+=(-v "$spec"); done < <(qcom_mounts "$products")
-    fi
-    # shared kernel-build prebuilts (public; LE.1.0 lines and cqm211 link /pkg/prebuilts), both paths
-    local prebuilts_dir; prebuilts_dir="$(resolve_prebuilts_dir "$CAVLI_ROOT/qcom/$BUNDLE_VERSION")"
-    [[ -n "$prebuilts_dir" ]] && RUN_ARGS+=(-v "$prebuilts_dir:/pkg/prebuilts:ro")
-    if [[ "$need_openwrt" == yes ]]; then
-        local openwrt_dir="$CAVLI_ROOT/openwrt/$BUNDLE_VERSION"
-        RUN_ARGS+=(-v "$openwrt_dir/openwrt-prebuilt-backup:/pkg/openwrt-prebuilt-backup:ro")
-        [[ -f "$openwrt_dir/BUNDLE_VERSION" ]] && RUN_ARGS+=(-v "$openwrt_dir/BUNDLE_VERSION:/pkg/OPENWRT_VERSION:ro")
-    fi
-    if [[ "$need_openwrt212" == yes ]]; then
-        local oc="$CAVLI_ROOT/openwrt212/$BUNDLE_VERSION/openwrt-prebuilt-backup"
-        [[ -d "$oc" ]] && RUN_ARGS+=(-v "$oc:/pkg/cqm212-openwrt-prebuilt:ro"
-                                     -e "OPENWRT_PREBUILT_CACHE_DIR=/pkg/cqm212-openwrt-prebuilt")
-        local kp="$CAVLI_ROOT/kprebuilts212/$BUNDLE_VERSION/prebuilts-kobuk"
-        [[ "$KPREBUILTS" == 1 && -d "$kp" ]] && RUN_ARGS+=(-v "$kp:/pkg/prebuilts-kobuk:ro")
+        while read -r spec; do [[ -n "$spec" ]] && RUN_ARGS+=(-v "$spec"); done < <(bundle_specs "$products")
+        [[ "$need_openwrt212" == yes && -d "$CAVLI_ROOT/openwrt212/$BUNDLE_VERSION/openwrt-prebuilt-backup" ]] \
+            && RUN_ARGS+=(-e "OPENWRT_PREBUILT_CACHE_DIR=/pkg/cqm212-openwrt-prebuilt")
     fi
     if [[ "$need_yocto" == yes ]]; then
-        local yocto_dir="$CAVLI_ROOT/yocto/$BUNDLE_VERSION" dl
         # DL_DIR, writable (Yocto adds files, .done stamps and locks); shared by cqm211 and aq62
-        dl="$(yocto_downloads_dir "$products")"; mkdir -p "$dl"
+        local dl; dl="$(yocto_downloads_dir "$products")"; mkdir -p "$dl"
         RUN_ARGS+=(-v "$dl:/pkg/yocto/downloads")
-        [[ -d "$yocto_dir/llvm-arm-toolchain-ship" ]] && RUN_ARGS+=(-v "$yocto_dir/llvm-arm-toolchain-ship:/pkg/yocto/llvm-arm-toolchain-ship:ro")
     fi
-
-    # line bundles, one read-only mount per AU tag (an AU symlink mounts its target)
-    local c d
-    for c in $(for p in $products; do line_bundles "$p"; done | sort -u); do
-        for d in "$CAVLI_ROOT/$c/$BUNDLE_VERSION"/{openwrt_cache,yocto}/*/; do
-            [[ -d "$d" ]] || continue
-            d="${d%/}"; RUN_ARGS+=(-v "$(realpath "$d"):/pkg/${d#"$CAVLI_ROOT/$c/$BUNDLE_VERSION/"}:ro")
-        done
-    done
 
     # Buildroot dl/ccache writable, the default path of its scripts; toolchain read-only.
     mkdir -p "$CAVLI_ROOT/buildroot/dl" "$CAVLI_ROOT/buildroot/ccache"
     RUN_ARGS+=(-v "$CAVLI_ROOT/buildroot:/pkg/buildroot")
-    [[ -d "$CAVLI_ROOT/buildroot/toolchain" ]] \
-        && RUN_ARGS+=(-v "$CAVLI_ROOT/buildroot/toolchain:/pkg/buildroot/toolchain:ro")
+    [[ "$LAYOUT" == linked || ! -d "$CAVLI_ROOT/buildroot/toolchain" ]] \
+        || RUN_ARGS+=(-v "$CAVLI_ROOT/buildroot/toolchain:/pkg/buildroot/toolchain:ro")
 
     # per-product writable caches — never shared between products.
     for p in $products; do
@@ -1133,6 +1156,135 @@ check_space() {
     (( free >= need )) || die "$CAVLI_ROOT: about $need GB free needed, $free GB available (CAVLI_SKIP_SPACE_CHECK=1 to try anyway)"
 }
 
+# --- linked layout: container first, bundles later -----------------------------
+# The container gets every mount that must exist before it is filled (home, workspace, -m dirs, ssh, caches, Yocto
+# downloads) plus $CAVLI_ROOT read-only at $STAGE_MOUNT. What a download stages later is made visible by symlinks
+# /pkg/... -> $STAGE_MOUNT/..., made with docker exec: no recreate, nothing running inside is stopped.
+link_bundles() {
+    local products="$1" spec src dst root lines="" outside=""
+    root="$(realpath "$CAVLI_ROOT")"
+    while read -r spec; do
+        [[ -n "$spec" ]] || continue
+        src="${spec%%:*}"; dst="${spec#*:}"; dst="${dst%%:*}"; src="$(realpath "$src")"
+        if [[ "$src" == "$root" || "$src" == "$root"/* ]]; then lines+="$STAGE_MOUNT${src#"$root"} $dst"$'\n'
+        else outside+="$spec"$'\n'; fi
+    done < <(bundle_specs "$products")
+    LINK_OUTSIDE="$outside"
+    docker exec -u 0 -e LINKS="$lines" "$CONTAINER_NAME" bash -c '
+        set -e
+        list=/pkg/.cavli-links
+        [ -f $list ] && while read -r l; do
+            [ -L "$l" ] && rm -f "$l"
+            [ -d "$l.cavli-image" ] && [ ! -e "$l" ] && mv "$l.cavli-image" "$l"
+        done < $list
+        : > $list
+        while read -r target dst; do
+            [ -n "$dst" ] || continue
+            # a directory of the image (empty, or the sectools shim) is set aside, as the old mount hid it
+            if [ -d "$dst" ] && [ ! -L "$dst" ]; then rmdir "$dst" 2>/dev/null || mv "$dst" "$dst.cavli-image"; fi
+            if [ -e "$dst" ] && [ ! -L "$dst" ]; then echo "link: $dst exists in the image and is not a link" >&2; exit 1; fi
+            mkdir -p "$(dirname "$dst")"; ln -sfnT "$target" "$dst"; echo "$dst" >> $list
+        done <<<"$LINKS"' || die "could not link the bundles into /pkg of $CONTAINER_NAME"
+    log "linked $(awk 'NF' <<<"$lines" | wc -l) staged item(s) into /pkg (no recreate)"
+}
+
+# Why the running container cannot take the new state by linking alone ("" = it can). Needs RUN_ARGS from build_run_args.
+recreate_reason() {
+    local n="$CONTAINER_NAME" i=0 have want img_have img_want
+    docker ps --format '{{.Names}}' | grep -qxF "$n" || { echo "it is not running"; return; }
+    [[ "$(state_get '.layout')" == linked ]] || { echo "it was made by setup without init"; return; }
+    img_have="$(docker inspect -f '{{.Image}}' "$n")"; img_want="$(docker image inspect -f '{{.Id}}' "$DOCKER_IMG:$IMAGE_TAG" 2>/dev/null || true)"
+    [[ "$img_have" == "$img_want" ]] || { echo "the image changed"; return; }
+    have="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$n")"
+    for want in "CQM_FULL=$FULL_MODE" "CQM_PRODUCTS=$(tr ' ' ',' <<<"$PRODUCTS_NOW")"; do
+        grep -qxF "$want" <<<"$have" || { echo "${want%%=*} changed (--internal/--external, or a product init did not list)"; return; }
+    done
+    have="$(docker inspect -f '{{range .Mounts}}{{.Source}} {{.Destination}}{{println}}{{end}}' "$n")"
+    while (( i < ${#RUN_ARGS[@]} )); do
+        if [[ "${RUN_ARGS[i]}" == -v ]]; then
+            local spec="${RUN_ARGS[i+1]}" src dst
+            src="${spec%%:*}"; dst="${spec#*:}"; dst="${dst%%:*}"
+            grep -qxF "$src $dst" <<<"$have" || grep -qxF "$(realpath "$src") $dst" <<<"$have" || { echo "a mount is new or changed ($dst)"; return; }
+        fi
+        i=$((i + 1))
+    done
+    while read -r spec; do   # a staged item outside CAVLI_ROOT cannot be linked: it needs its own mount
+        [[ -n "$spec" ]] || continue
+        dst="${spec#*:}"; dst="${dst%%:*}"
+        grep -q " $dst\$" <<<"$have" || { echo "a staged directory outside $CAVLI_ROOT ($dst) needs a mount"; return; }
+    done <<<"$LINK_OUTSIDE"
+    return 0
+}
+
+# The container for $1 = product list: recreate when it must be, else link. Mounts are always rebuilt from state.
+ensure_container() {
+    local products reason=""
+    products="$(echo $1)"; PRODUCTS_NOW="$products"
+    build_run_args "$products"
+    if [[ "$LAYOUT" == linked ]]; then
+        if container_owned "$CONTAINER_NAME" && docker ps -a --format '{{.Names}}' | grep -qxF "$CONTAINER_NAME"; then
+            link_probe "$products"
+            reason="$(recreate_reason)"
+            if [[ -z "$reason" ]]; then link_bundles "$products"; return 0; fi
+        fi
+    fi
+    if container_owned "$CONTAINER_NAME"; then
+        docker ps --format '{{.Names}}' | grep -qxF "$CONTAINER_NAME" \
+            && log "recreating $CONTAINER_NAME${reason:+ ($reason)} — anything running inside it is stopped; mounts are kept"
+        docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+    fi
+    # a staged item outside CAVLI_ROOT is mounted at creation (linked layout)
+    if [[ "$LAYOUT" == linked ]]; then
+        link_probe "$products"
+        local spec; while read -r spec; do [[ -n "$spec" ]] && RUN_ARGS+=(-v "$spec"); done <<<"$LINK_OUTSIDE"
+    fi
+    docker run "${RUN_ARGS[@]}" "$DOCKER_IMG:$IMAGE_TAG" tail -f /dev/null >/dev/null
+    record_container "$CONTAINER_NAME"
+    local i; for i in $(seq 1 30); do
+        docker exec "$CONTAINER_NAME" id "$(id -un)" >/dev/null 2>&1 && break
+        sleep 0.5
+    done
+    [[ "$LAYOUT" == linked ]] && link_bundles "$products"
+    return 0
+}
+
+# Which staged items lie outside CAVLI_ROOT (sets LINK_OUTSIDE) without touching the container.
+link_probe() {
+    local root spec src; root="$(realpath "$CAVLI_ROOT")"; LINK_OUTSIDE=""
+    while read -r spec; do
+        [[ -n "$spec" ]] || continue
+        src="$(realpath "${spec%%:*}")"
+        [[ "$src" == "$root" || "$src" == "$root"/* ]] || LINK_OUTSIDE+="$spec"$'\n'
+    done < <(bundle_specs "$1")
+    return 0
+}
+
+cmd_init() {
+    local products="${*:-$ALL_PRODUCTS}" p
+    products="$(tr ', ' '  ' <<<"$products")"
+    for p in $products; do
+        case " $ALL_PRODUCTS " in *" $p "*) ;; *) die "unknown product: $p";; esac
+    done
+    guard_container "$CONTAINER_NAME"
+    lock_dir "$CAVLI_ROOT" 7
+    mkdir -p "$CAVLI_ROOT/cache" "$CAVLI_ROOT/workspace" "$CAVLI_ROOT/home"
+    LAYOUT=linked
+    pull_image
+    local installed all
+    installed="$(state_get '.products | keys | join(" ")')"
+    all="$(printf '%s\n' $installed $products $(state_get '(.planned // []) | join(" ")') | sort -u | tr '\n' ' ')"
+    ensure_container "$all"
+    docker exec -u 0 "$CONTAINER_NAME" sh -c 'command -v bc >/dev/null && command -v cpio >/dev/null ||
+        { apt-get update -qq && apt-get install -y -qq --no-install-recommends bc cpio >/dev/null 2>&1; }' \
+        || log "warning: could not install bc/cpio (needed by Buildroot)"
+    PLANNED="$all"; state_merge ""
+    [[ "$SSH_ENABLED" == 1 ]] && { [[ -d "$HOME/.ssh" ]] && log "mounted ~/.ssh read-only" || log "~/.ssh not found — skipped"; } \
+        || log "~/.ssh not mounted (--no-ssh)"
+    log "done. container: $CONTAINER_NAME is running, nothing downloaded yet (products: $all)."
+    log "next: ./cavli-setup setup [products]$([[ "$FULL_MODE" == 1 ]] && echo ' --internal') $([[ -n "$NAME_ARG" ]] && echo "--name $NAME_ARG")"
+    log "shell in: docker exec -it --user \$(id -un) -e HOME=\$HOME $CONTAINER_NAME bash -l"
+}
+
 cmd_setup() {
     local new_products="${*:-$ALL_PRODUCTS}" c
     new_products="$(tr ', ' '  ' <<<"$new_products")"
@@ -1183,20 +1335,9 @@ cmd_setup() {
     [[ -z "$pull_pid" ]] || wait "$pull_pid" || exit 1
     merge_downloads "$all_products"
 
-    build_run_args "$all_products"
-    if container_owned "$CONTAINER_NAME"; then
-        docker ps --format '{{.Names}}' | grep -qxF "$CONTAINER_NAME" \
-            && log "recreating $CONTAINER_NAME — anything running inside it is stopped"
-        docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
-    fi
-    docker run "${RUN_ARGS[@]}" "$DOCKER_IMG:$IMAGE_TAG" tail -f /dev/null >/dev/null
-    record_container "$CONTAINER_NAME"
-
-    # wait for entrypoint.sh's useradd before printing the exec hint below.
-    local i; for i in $(seq 1 30); do
-        docker exec "$CONTAINER_NAME" id "$(id -un)" >/dev/null 2>&1 && break
-        sleep 0.5
-    done
+    [[ "$(state_get '.layout')" == linked ]] && LAYOUT=linked
+    PLANNED=""; [[ "$LAYOUT" == linked ]] && PLANNED="$(printf '%s\n' $all_products $(state_get '(.planned // []) | join(" ")') | sort -u | tr '\n' ' ')"
+    ensure_container "${PLANNED:-$all_products}"
 
     # Buildroot host deps missing from images <= 1.1.4.
     docker exec -u 0 "$CONTAINER_NAME" sh -c 'command -v bc >/dev/null && command -v cpio >/dev/null ||
@@ -1222,13 +1363,13 @@ print_timing() {
 
 cmd_update() {
     local installed; installed="$(state_get '.products | keys | join(" ")')"
-    [[ -n "$installed" ]] || die "nothing installed yet — run 'setup' first"
+    [[ -n "$installed" ]] || die "nothing downloaded yet — run 'setup' first"
     local cur_img cur_bv
     cur_img="$(state_get '.image_tag')"; cur_bv="$(state_get '.bundle_version')"
     log "updating: image $cur_img -> $IMAGE_TAG, bundles $cur_bv -> $BUNDLE_VERSION"
     log "recorded products: $installed"
-    # Always re-pull + recreate: an image can be republished under the same
-    # tag, so a tag match alone doesn't mean nothing changed.
+    # Always re-pull: an image can be republished under the same tag, so a tag match alone doesn't mean nothing changed.
+    # A container made by setup alone is then recreated; one made by init only when the image really changed.
     cmd_setup "$(tr ' ' ',' <<<"$installed")"
 }
 
@@ -1238,11 +1379,13 @@ cmd_status() {
     echo "image tag (target):   $IMAGE_TAG"
     echo "bundle version (target): $BUNDLE_VERSION"
     echo "bundle source: $(state_get '.bundle_dir' | sed "s/^$/GitHub release (or Drive with CAVLI_BUNDLE_SOURCE=drive)/")"
-    echo "ssh mounted: $(state_get '.ssh')"
-    echo "yocto downloads (cqm211, aq62): $(yocto_downloads_dir "$(state_get '.products | keys | join(" ")')") (/pkg/yocto/downloads)"
+    echo "ssh mounted: $(jq -r '.ssh // true' "$STATE_FILE")"
+    echo "layout: $([[ "$(state_get '.layout')" == linked ]] && echo 'linked (made by init: setup links bundles in, no recreate)' || echo 'direct (setup recreates the container)')"
+    echo "yocto downloads (cqm211, aq62): $(yocto_downloads_dir "$(state_get '(.products | keys) + (.planned // []) | join(" ")')") (/pkg/yocto/downloads)"
     echo "buildroot bundle: $(cat "$CAVLI_ROOT/buildroot/BUNDLE_VERSION" 2>/dev/null || echo none)$([[ "$BUILDROOT" == 1 ]] || echo ' (off)')"
-    echo "installed:"
+    echo "products:"
     jq -r '.products | to_entries[] | "  \(.key): image=\(.value.image_tag) bundle=\(.value.bundle_version) source=\(.value.bundle_source // "release")"' "$STATE_FILE"
+    jq -r '(.planned // []) - (.products | keys) | .[] | "  \(.): not downloaded (run: cavli-setup setup \(.))"' "$STATE_FILE"
     echo "mounts:"
     echo "  $CAVLI_ROOT/workspace (default)"
     jq -r '.mounts[]? | "  \(.)"' "$STATE_FILE"
@@ -1295,6 +1438,7 @@ cmd_status() {
         echo "/pkg in $CONTAINER_NAME:"
         docker inspect "$CONTAINER_NAME" --format '{{range .Mounts}}{{.Destination}}{{if not .RW}} (ro){{end}}{{"\n"}}{{end}}' \
             | grep '^/pkg' | sort | sed 's/^/  /'
+        docker exec "$CONTAINER_NAME" cat /pkg/.cavli-links 2>/dev/null | sort | sed 's/^/  (link) /' || true
     fi
 }
 
@@ -1307,10 +1451,11 @@ SSH_SET=""
 BUILDROOT=""
 KPREBUILTS=""
 ARGS=()
+NAME_ARG="${CAVLI_NAME_SUFFIX:-}"
 while [[ $# -gt 0 ]]; do
     case "$1" in --name|--bundle-dir|-m) [[ $# -ge 2 ]] || die "$1 needs a value";; esac
     case "$1" in
-        --name)       CAVLI_NAME_SUFFIX="$2"; shift 2;;
+        --name)       CAVLI_NAME_SUFFIX="$2"; NAME_ARG="$2"; shift 2;;
         --bundle-dir) BUNDLE_DIR="$2"; BUNDLE_DIR_SET=1; shift 2;;
         -m)           mount_rp="$(realpath -e -- "$2" 2>/dev/null)" || die "-m $2: no such directory"
                       ALL_MOUNTS+=("$mount_rp"); shift 2;;
@@ -1366,8 +1511,9 @@ mapfile -t ALL_MOUNTS < <(printf '%s\n' "${ALL_MOUNTS[@]}" | sort -u | sed '/^$/
 [[ -n "$FULL_MODE" ]] || { [[ "$(state_get '.full')" == "true" ]] && FULL_MODE=1 || FULL_MODE=0; }
 
 case "$CMD" in
+    init)    shift; cmd_init "$@";;
     setup)   shift; cmd_setup "$@";;
     update)  shift; cmd_update "$@";;
     status)  cmd_status;;
-    *) die "unknown command: $CMD (setup|update|status|version)";;
+    *) die "unknown command: $CMD (init|setup|update|status|version)";;
 esac
