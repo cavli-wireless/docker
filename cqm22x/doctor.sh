@@ -243,7 +243,8 @@ fi  # WANT_QCOM
 if [[ "$WANT_OPENWRT" == yes ]]; then
     echo
     echo "openwrt bundle ($PRODUCT)"
-    ow_cache="${OPENWRT_PREBUILT_CACHE_DIR:-/pkg/openwrt-prebuilt-backup}"
+    ow_cache=/pkg/openwrt-prebuilt-backup
+    [[ "$PRODUCT" == cqm212 ]] && ow_cache="${OPENWRT_PREBUILT_CACHE_DIR:-$ow_cache}"
     if [[ -d "$ow_cache" ]]; then
         # Without this the first app build compiles gcc/binutils/musl from
         # source — hours instead of an extract. It is not fatal, so it warns.

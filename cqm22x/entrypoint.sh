@@ -12,6 +12,14 @@
 
 set -euo pipefail
 
+# plain `docker run` (no -e): run as the owner of the mounted /work, else of /pkg
+if [[ -z "${CQM_UID:-}" ]]; then
+    for d in /work /pkg; do
+        u="$(stat -c %u "$d" 2>/dev/null || echo 0)"
+        [[ "$u" != 0 ]] && { CQM_UID="$u"; CQM_GID="${CQM_GID:-$(stat -c %g "$d")}"; break; }
+    done
+fi
+
 CQM_UID="${CQM_UID:-1000}"
 CQM_GID="${CQM_GID:-1000}"
 CQM_USER="${CQM_USER:-builder}"

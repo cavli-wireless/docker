@@ -1,6 +1,6 @@
 # Cavli build environment
 
-> Container from a ready bundle, no download: [README-container.md](README-container.md) (`cavli-container`, image `cavli-buildenv:1.2.0`).
+> One download, then a plain `docker run`: [README-container.md](README-container.md) (image `cavli-buildenv:1.3.0`).
 
 One Docker container to build Cavli firmware: **cqm220**, **cqm212**, **cqm211** and **aq62** (SA525M).
 `cavli-setup` downloads the tools and creates the container `cavli_<user>`, which has your user name, uid/gid and
