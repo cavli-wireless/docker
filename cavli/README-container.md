@@ -1,27 +1,31 @@
 # Cavli build container: one download, one `docker run`
 
 One image builds cqm220-0, cqm220-3, cqm211, cqm212 and aq62. All tools and caches live in one host directory that
-you mount on `/pkg`. The PC needs only Docker (your user in the `docker` group).
+you mount on `/pkg`.
 
 ```bash
 IMG=ghcr.io/cavli-wireless-public/cavli-buildenv:1.3.0
-mkdir -p ~/cavli-pkg ~/src          # make them yourself, so that they belong to you
 ```
 
 ## 1. Download the bundle (once per PC)
 
 ```bash
-docker run --rm -it -v ~/cavli-pkg:/pkg $IMG cavli-download
+wget https://raw.githubusercontent.com/cavli-wireless/docker/feature/cavli-setup/cavli/cavli-download
+bash cavli-download ~/cavli-pkg
 ```
 
-- It asks for a GitHub login (device code) for the Qualcomm tools: your account must be in `cavli-wireless`.
-- Fewer products: `cavli-download cqm220`. No Qualcomm tools (app build only): `cavli-download --no-qcom`.
+- Needs `curl`, `tar`, `zstd`, and for the Qualcomm tools `gh` with an account in `cavli-wireless`
+  (it asks for a login if there is none).
+- Fewer products: `bash cavli-download ~/cavli-pkg cqm220`. App build only, no Qualcomm tools: add `--no-qcom`
+  (`cqm-doctor` then reports the Qualcomm tools as missing).
 - Everything is about 70 GB on disk; keep some 20 GB more free while it downloads.
 - Stopped or failed: run the same command again, it resumes.
+- After PR #2 is merged, replace `feature/cavli-setup` with `main` in the URL.
 
 ## 2. Create the container
 
 ```bash
+mkdir -p ~/src                      # make it yourself, so that it belongs to you
 docker run -it --name cavli -v ~/cavli-pkg:/pkg -v ~/src:/work $IMG
 ```
 
@@ -46,8 +50,8 @@ docker tag cavli-buildenv:1.3.0 ghcr.io/cavli-wireless-public/cavli-buildenv:1.3
 docker push ghcr.io/cavli-wireless-public/cavli-buildenv:1.3.0
 ```
 
-The context is `cqm22x/` (`cavli-download`, entrypoint, doctor, vendored sources). Never push over an old tag.
-The download pins (names, sha256) are in `cqm22x/cavli-download`.
+The context is `cqm22x/` (entrypoint, doctor, vendored sources). Never push over an old tag.
+The download pins (names, sha256) are in `cavli/cavli-download`.
 
 ## Limits
 

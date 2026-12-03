@@ -4,7 +4,7 @@
 #
 # OS + light host tools only (python 2.7/3.6/3.8/3.10/3.12, gcc-10, repo, dtc, nanopb, rclone, gh, the Yocto and
 # TelAF host tools). NO bundle: no Qualcomm tools, kernel tools, compilers or caches. They are mounted at run time
-# as one directory on /pkg, filled by cavli-download (in the image). The image contains nothing proprietary.
+# as one directory on /pkg, filled on the PC by cavli/cavli-download. The image contains nothing proprietary.
 #
 # Build (context is cqm22x/, which holds entrypoint.sh, doctor.sh, sectools-shim and vendor/):
 #   docker build -f cavli/Dockerfile --build-arg IMAGE_VERSION=1.3.0 -t cavli-buildenv:1.3.0 cqm22x
@@ -325,11 +325,9 @@ LABEL org.opencontainers.image.title="Cavli build environment" \
       org.opencontainers.image.revision="${IMAGE_REVISION}" \
       org.opencontainers.image.licenses="NOASSERTION"
 
-# `docker run -v <dir>:/pkg` needs no other option: cavli-download fills <dir> with the image's own /pkg files
-# (kept here, the mount hides them) plus the bundle. Only the cqm212 build reads OPENWRT_PREBUILT_CACHE_DIR.
+# `docker run -v <dir>:/pkg` needs no other option: the mount hides the image's own /pkg files, so they are kept
+# here and entrypoint.sh adds them to <dir>. Only the cqm212 build reads OPENWRT_PREBUILT_CACHE_DIR.
 RUN mkdir -p /opt/cavli && cp -a /pkg /opt/cavli/pkg-seed
-COPY cavli-download /usr/local/bin/cavli-download
-RUN chmod 0755 /usr/local/bin/cavli-download
 ENV OPENWRT_PREBUILT_CACHE_DIR=/pkg/cqm212-openwrt-prebuilt
 WORKDIR /work
 

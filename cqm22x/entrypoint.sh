@@ -97,6 +97,12 @@ EOF
     fi
 fi
 
+# a mounted /pkg hides the image's own /pkg files (dtc, boottools, sectools shim): add the missing ones
+if [[ -d /opt/cavli/pkg-seed ]]; then
+    setpriv --reuid="$CQM_UID" --regid="$CQM_GID" --clear-groups \
+        cp -a --no-clobber /opt/cavli/pkg-seed/. /pkg/ 2>/dev/null || true
+fi
+
 exec setpriv --reuid="$CQM_UID" --regid="$CQM_GID" --init-groups \
      env HOME="$home" USER="$CQM_USER" LOGNAME="$CQM_USER" \
          CQM_BUNDLE_VERSION="${CQM_BUNDLE_VERSION:-none}" \
