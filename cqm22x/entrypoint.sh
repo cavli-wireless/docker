@@ -12,6 +12,14 @@
 
 set -euo pipefail
 
+# plain `docker run` (no -e): run as the owner of the mounted /work, else of /pkg
+if [[ -z "${CQM_UID:-}" ]]; then
+    for d in /work /pkg; do
+        u="$(stat -c %u "$d" 2>/dev/null || echo 0)"
+        [[ "$u" != 0 ]] && { CQM_UID="$u"; CQM_GID="${CQM_GID:-$(stat -c %g "$d")}"; break; }
+    done
+fi
+
 CQM_UID="${CQM_UID:-1000}"
 CQM_GID="${CQM_GID:-1000}"
 CQM_USER="${CQM_USER:-builder}"
@@ -78,7 +86,7 @@ if [[ -d "$home" ]]; then
         cat > "$notice" <<'EOF'
 customer install: Qualcomm tools are not installed. openwrt/yocto app builds
 work; building modem/tz/boot needs the full install (an internal user runs
-cqm22x-setup setup --full).
+cavli-setup setup --internal).
 EOF
         chown "$CQM_UID:$CQM_GID" "$notice" 2>/dev/null || true
         grep -qF ".cqm-customer-notice" "$home/.bash_profile" 2>/dev/null \
@@ -87,6 +95,12 @@ EOF
     else
         rm -f "$notice"
     fi
+fi
+
+# a mounted /pkg hides the image's own /pkg files (dtc, boottools, sectools shim): add the missing ones
+if [[ -d /opt/cavli/pkg-seed ]]; then
+    setpriv --reuid="$CQM_UID" --regid="$CQM_GID" --clear-groups \
+        cp -a --no-clobber /opt/cavli/pkg-seed/. /pkg/ 2>/dev/null || true
 fi
 
 exec setpriv --reuid="$CQM_UID" --regid="$CQM_GID" --init-groups \

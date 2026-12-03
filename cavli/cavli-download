@@ -1,0 +1,132 @@
+#!/bin/bash
+# cavli-download <dir> [--no-qcom] [cqm220 cqm212 cqm211 aq62 ...]   (default: all)
+# Runs on the PC. Fills <dir> with tools, kernel prebuilts and caches; then mount <dir> on /pkg. Re-run to resume.
+# Qualcomm tools come from a private release: needs gh and an account in the cavli-wireless org.
+set -euo pipefail
+
+PUB=cavli-wireless-public/cqm2xx-bundles
+QREPO=cavli-wireless/cqm2xx-qcom-bundles
+QTAG=qcom-split-1.1.0
+JOBS=${CAVLI_DL_JOBS:-8}
+
+log() { printf '[cavli-download] %s\n' "$*"; }
+die() { printf '[cavli-download] error: %s\n' "$*" >&2; exit 1; }
+usage="usage: cavli-download <dir> [--no-qcom] [cqm220 cqm212 cqm211 aq62]"
+
+QCOM=1; PKG=; PRODUCTS=()
+for a in "$@"; do
+    case "$a" in
+        --no-qcom) QCOM=0;;
+        cqm220|cqm212|cqm211|aq62) PRODUCTS+=("$a");;
+        -*) die "$usage";;
+        *) [[ -z $PKG ]] || die "$usage"; PKG=$a;;
+    esac
+done
+[[ -n $PKG ]] || die "$usage"
+(( ${#PRODUCTS[@]} )) || PRODUCTS=(cqm220 cqm212 cqm211 aq62)
+has() { [[ " ${PRODUCTS[*]} " == *" $1 "* ]]; }
+
+need=(curl tar zstd sha256sum flock)
+(( QCOM )) && { has cqm220 || has cqm212 || has cqm211; } && need+=(gh)
+for c in "${need[@]}"; do command -v "$c" >/dev/null || die "$c is not installed (gh: https://cli.github.com, or use --no-qcom)"; done
+
+mkdir -p "$PKG"; PKG=$(cd "$PKG" && pwd); DL=$PKG/.download
+[[ -w $PKG ]] || die "$PKG is not writable"
+exec 9>"$PKG/.download.lock"; flock -n 9 || die "another download is running on this directory"
+mkdir -p "$DL" "$PKG/.done"
+
+# one URL to a file, resumed until complete; $3 = optional curl header file
+get() {
+    local url=$1 out=$2 i
+    [[ -f $out ]] && return 0
+    for i in $(seq 1 30); do
+        curl -fsSL --connect-timeout 20 --speed-limit 1000 --speed-time 30 ${3:+-H "@$3"} -C - -o "$out.tmp" "$url" \
+            && { mv "$out.tmp" "$out"; return 0; }
+        sleep 5
+    done
+    return 1
+}
+
+# item NAME SHA DEST HEADER URL... : download the parts in parallel, check the sha256 of the whole, unpack into DEST
+item() {
+    local name=$1 sha=$2 dest=$3 hdr=$4; shift 4
+    [[ -f $PKG/.done/$name-$sha ]] && { log "$name: already there"; return 0; }
+    local d=$DL/$name i=0 url files=() p; mkdir -p "$d" "$dest"
+    log "$name: downloading $# file(s)"
+    for url in "$@"; do
+        p=$d/$(printf 'part%03d' $i); files+=("$p"); i=$((i + 1))
+        while (( $(jobs -rp | wc -l) >= JOBS )); do wait -n || die "$name: download failed, run again to resume"; done
+        get "$url" "$p" "$hdr" &
+    done
+    while (( $(jobs -rp | wc -l) )); do wait -n || die "$name: download failed, run again to resume"; done
+    for p in "${files[@]}"; do [[ -f $p ]] || die "$name: download failed, run again to resume"; done
+    log "$name: checking and unpacking"
+    [[ $(cat "${files[@]}" | sha256sum | cut -d' ' -f1) == "$sha" ]] || { rm -rf "$d"; die "$name: checksum mismatch, run again"; }
+    cat "${files[@]}" | tar --use-compress-program='zstd -d -T0 --long=31' -xf - -C "$dest"
+    rm -rf "$d"; touch "$PKG/.done/$name-$sha"
+}
+
+# public NAME SHA TAG PARTS DEST
+public() {
+    local name=$1 sha=$2 base=https://github.com/$PUB/releases/download/$3 n=$4 dest=$5 i urls=()
+    if (( n == 1 )); then urls=("$base/$name")
+    else for ((i = 0; i < n; i++)); do urls+=("$base/$name.part$(printf '%02d' $i)"); done; fi
+    item "$name" "$sha" "$dest" "" "${urls[@]}"
+}
+
+# --- Qualcomm tools (first: the login needs you at the keyboard) ------------
+qparts=()
+if (( QCOM )) && { has cqm220 || has cqm212 || has cqm211; }; then
+    qparts=(qcom_common)
+    for p in cqm220 cqm212 cqm211; do has $p && qparts+=("qcom_${p#cqm}"); done
+    gh auth status --hostname github.com >/dev/null 2>&1 \
+        || gh auth login --hostname github.com --git-protocol https --web || die "GitHub login failed"
+    HDR=$(mktemp /tmp/hdr.XXXXXX); trap 'rm -f "$HDR"' EXIT
+    printf 'Authorization: Bearer %s\nAccept: application/octet-stream\n' "$(gh auth token)" > "$HDR"
+    assets=$(gh api "repos/$QREPO/releases/tags/$QTAG" --jq '.assets[] | "\(.name) \(.url)"') \
+        || die "cannot read $QREPO $QTAG: is your account a member of the org?"
+    for part in "${qparts[@]}"; do
+        name=cqm22x-$part-1.1.0.tar.zst
+        sumurl=$(awk -v n="$name.sha256" '$1 == n {print $2}' <<<"$assets")
+        mapfile -t urls < <(awk -v n="$name" '$1 == n || index($1, n ".part") == 1' <<<"$assets" | sort | awk '{print $2}')
+        [[ -n $sumurl ]] && (( ${#urls[@]} )) || die "$name is not in $QREPO $QTAG"
+        sha=$(curl -fsSL --retry 3 -H "@$HDR" "$sumurl" | awk '{print $1; exit}')
+        [[ $sha =~ ^[0-9a-f]{64}$ ]] || die "$name: no sha256"
+        item "$name" "$sha" "$PKG" "$HDR" "${urls[@]}"
+    done
+fi
+
+# --- public bundles ----------------------------------------------------------
+if has cqm220 || has cqm211 || has aq62; then
+    public cqm22x-kp220-1.1.0.tar.zst 48675a220c6eac5fd7e63d96a2010e70468c0d824a60fa1ebb71c25041827cca bundles-1.1.0 1 "$PKG"
+fi
+if has cqm220; then
+    public cqm22x-openwrt-prebuilt-backup-1.1.1.tar.zst 8f0fb90b6ee32a351d3d2a171769f8c180475d6afb1f482fc5ebc5b5f3757806 bundles-1.1.1 2 "$PKG"
+    echo 1.1.0 > "$PKG/OPENWRT_VERSION"
+    mkdir -p "$PKG/openwrt/cqm220"
+fi
+if has cqm212; then
+    public cqm22x-kp212-1.1.0.tar.zst 38c6479308490cde79e084cbf1ccae5c86ec219933d5d5d46192fabbf9306983 bundles-1.1.0 2 "$PKG"
+    # the archive holds openwrt-prebuilt-backup/, the same name as the cqm220 cache
+    name=cqm22x-openwrt212-1.1.0.tar.zst sha=e768896b60732706fc3c52f8280e7fdfcde121e1b54356b40d3c21fe980cad92
+    public $name $sha bundles-1.1.0 1 "$PKG/.unpack212"
+    if [[ -d "$PKG/.unpack212/openwrt-prebuilt-backup" ]]; then
+        rm -rf "$PKG/cqm212-openwrt-prebuilt"
+        mv "$PKG/.unpack212/openwrt-prebuilt-backup" "$PKG/cqm212-openwrt-prebuilt"
+    fi
+    rm -rf "$PKG/.unpack212"
+    [[ -d "$PKG/cqm212-openwrt-prebuilt" ]] || { rm -f "$PKG/.done/$name-$sha"; die "cqm212 cache missing, run again"; }
+fi
+if has cqm211 || has aq62; then
+    public cqm22x-yocto-downloads-1.1.0.tar.zst 936d6a1409e869c55a19ad8c9f14fc423845e3a3c8c844e5eab4fa59c1d3ae5a bundles-1.1.0 13 "$PKG/yocto"
+fi
+
+# builds ask for the short tool version too: 16.0.2 -> 16.0.2.0
+for d in "$PKG"/qct/software/llvm/release/arm/*/ "$PKG"/qct/software/arm/*/; do
+    d=${d%/}
+    [[ -d $d && ! -L $d && ${d##*/} =~ ^[0-9]+(\.[0-9]+){3}$ ]] || continue
+    [[ -e ${d%.*} ]] || ln -s "${d##*/}" "${d%.*}"
+done
+
+rm -rf "$DL"
+log "done in $PKG: ${PRODUCTS[*]} ($( (( ${#qparts[@]} )) && echo with || echo without ) Qualcomm tools)"
